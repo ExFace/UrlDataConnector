@@ -397,6 +397,7 @@ class HttpConnector extends AbstractUrlConnector implements HttpConnectionInterf
         // Default Headers zur Request hinzufuegen, um sie im Tracer anzuzeigen.
         $query = $this->addDefaultHeadersToQuery($query);
         if ($this->willIgnore($query) === true) {
+            $query->setResponseExplanation('Request skipped by the connector; no live request was sent.');
             $query->setResponse(new Response());
         } else {
             if ($this->isConnected() === false) {
@@ -405,21 +406,33 @@ class HttpConnector extends AbstractUrlConnector implements HttpConnectionInterf
             try {
                 if (! $query->isUriFixed() && $this->getFixedUrlParams()) {
                     $uri = $query->getRequest()->getUri();
-                    $query->setRequest($query->getRequest()->withUri($uri->withQuery($uri->getQuery() . $this->getFixedUrlParams())));
+                    $fixedParams = $this->getFixedUrlParams();
+                    if ($query->hasRequestValidator() && $uri->getQuery() === '') {
+                        $fixedParams = ltrim($fixedParams, '&');
+                    }
+                    $query->setRequest($query->getRequest()->withUri($uri->withQuery($uri->getQuery() . $fixedParams)));
                 }
                 $request = $query->getRequest();
                 $request = $this->prepareRequest($request);
-                
+            } catch (\Throwable $re) {
+                throw $this->createResponseException($query, null, $re);
+            }
+
+            $query->validateRequest($request);
+
+            $options = $query->getRequestOptions();
+            try {
                 if ($this->isDebugMode()) {
                     $dbg = $this->getDebugResponse();
                     $dbgHeaders = $dbg->getProperty('headers') ? $dbg->getProperty('headers')->toArray() : [];
                     $dbgBody = $dbg->getProperty('body') instanceof UxonObject ? $dbg->getProperty('body')->toJson(true) : $dbg->getProperty('body');
                     $response = new Response($dbg->getProperty('status') ?? '200', $dbgHeaders, $dbgBody); 
-                    if ($response->getStatusCode() >= 400) {
+                    $query->setResponseExplanation('Simulated response from the connector debug configuration.');
+                    if (($options['http_errors'] ?? true) && $response->getStatusCode() >= 400) {
                         throw new RequestException('FAKE error from HTTP connector debug mode', $request, $response);
                     }
                 } else {
-                    $response = $this->getClient()->send($request);
+                    $response = $this->getClient()->send($request, $options);
                 }
                 
                 $query->setResponse($response);
