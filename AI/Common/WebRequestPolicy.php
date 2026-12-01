@@ -34,6 +34,13 @@ use Psr\Http\Message\RequestInterface;
 final class WebRequestPolicy
 {
     /**
+     * Optionally accepts OData system segments and key predicates in API paths.
+     */
+    public function __construct(private bool $allowODataPathSyntax = false)
+    {
+    }
+
+    /**
      * Builds a request for a path relative to the connection's base directory.
      */
     public function buildRequest(string $base, string $method, string $path, array $query, array $headers, array $overrides, ?string $body): RequestInterface
@@ -86,9 +93,10 @@ final class WebRequestPolicy
     /**
      * Accepts simple path segments without escapes or dot traversal.
      */
-    private function checkPath(string $path): void
+    public function checkPath(string $path): void
     {
-        if (strlen($path) > 2048 || ! preg_match('#\A(?:[a-zA-Z0-9._~-]+/)*[a-zA-Z0-9._~-]*\z#', $path)
+        $segment = $this->allowODataPathSyntax ? "[a-zA-Z0-9._~\$(),'=-]" : '[a-zA-Z0-9._~-]';
+        if (strlen($path) > 2048 || ! preg_match('#\A(?:' . $segment . '+/)*' . $segment . '*\z#', $path)
             || preg_match('#(?:\A|/)\.{1,2}(?:/|\z)#', $path)) {
             throw new InvalidArgumentException('Use a base-relative path without encoded characters, dot segments, or a query string.');
         }
@@ -142,7 +150,7 @@ final class WebRequestPolicy
         if ((string) $uri->withQuery('') !== (string) $expected->withQuery('')
             || $original->getMethod() !== $effective->getMethod()
             || $original->getHeader('Host') !== $effective->getHeader('Host')
-            || $effective->getRequestTarget() !== $uri->getPath() . ($uri->getQuery() === '' ? '' : '?' . $uri->getQuery())) {
+            || $effective->getRequestTarget() !== ($uri->getPath() === '' ? '/' : $uri->getPath()) . ($uri->getQuery() === '' ? '' : '?' . $uri->getQuery())) {
             throw new InvalidArgumentException('The connector changed the approved HTTP destination or method.');
         }
         $this->checkQueryAndBody($effective, $queries, $params, $bodies);

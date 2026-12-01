@@ -17,6 +17,7 @@ use Symfony\Component\Cache\Adapter\FilesystemAdapter;
 use GuzzleHttp\Exception\RequestException;
 use exface\UrlDataConnector\Exceptions\HttpConnectorRequestError;
 use exface\UrlDataConnector\Interfaces\HttpConnectionInterface;
+use exface\UrlDataConnector\Interfaces\HttpApiConnectionInterface;
 use Psr\Http\Message\ResponseInterface;
 use exface\Core\DataTypes\StringDataType;
 use GuzzleHttp\Psr7\Uri;
@@ -149,7 +150,7 @@ use GuzzleHttp\Psr7\UriResolver;
  * @author Andrej Kabachnik
  *        
  */
-class HttpConnector extends AbstractUrlConnector implements HttpConnectionInterface, FileDownloadConnectionInterface
+class HttpConnector extends AbstractUrlConnector implements HttpApiConnectionInterface, FileDownloadConnectionInterface
 {
     private $user = null;
     private $password = null;
@@ -1114,7 +1115,23 @@ class HttpConnector extends AbstractUrlConnector implements HttpConnectionInterf
     {
         return $this->swaggerUrl;
     }
-    
+
+    /**
+     * Returns the configured OpenAPI document URL, or an empty string if not configured.
+     */
+    public function getMetadataUrl(): string
+    {
+        return $this->getSwaggerUrl() ?? '';
+    }
+
+    /**
+     * Identifies the format of this connector's metadata document.
+     */
+    public function getType(): string
+    {
+        return 'OpenAPI';
+    }
+
     /**
      * URL of the Swagger/OpenAPI description of the web service (if available).
      * 

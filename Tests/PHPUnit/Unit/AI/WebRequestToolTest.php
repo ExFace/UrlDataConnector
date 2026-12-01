@@ -1,6 +1,8 @@
 <?php
 namespace exface\UrlDataConnector\Tests\PHPUnit\Unit\AI;
 
+use axenox\GenAI\Exceptions\AiToolRuntimeError;
+use axenox\GenAI\Interfaces\AiTaskHandlerInterface;
 use exface\Core\DataTypes\MarkdownDataType;
 use exface\Core\CommonLogic\Selectors\DataConnectorSelector;
 use exface\Core\CommonLogic\UxonObject;
@@ -8,16 +10,29 @@ use exface\Core\Exceptions\InvalidArgumentException;
 use exface\Core\Exceptions\RuntimeException;
 use exface\Core\CommonLogic\Workbench;
 use exface\Core\Factories\DataTypeFactory;
+use exface\Core\Interfaces\DataSources\DataSourceInterface;
+use exface\Core\Interfaces\DataSources\ModelLoaderInterface;
+use exface\Core\Interfaces\Events\EventManagerInterface;
+use exface\Core\Interfaces\Model\ModelInterface;
+use exface\Core\Interfaces\Security\AuthenticationTokenInterface;
+use exface\Core\Interfaces\Security\SecurityManagerInterface;
+use exface\Core\Interfaces\Tasks\TaskInterface;
+use exface\Core\Interfaces\WorkbenchCacheInterface;
 use exface\UrlDataConnector\AI\AiToolResultHttpResponse;
 use exface\UrlDataConnector\AI\Common\WebRequestPolicy;
 use exface\UrlDataConnector\AI\Tools\WebRequestTool;
+use exface\UrlDataConnector\AI\Tools\WebAPITool;
 use exface\UrlDataConnector\DataConnectors\HttpConnector;
+use exface\UrlDataConnector\DataConnectors\OData4Connector;
+use exface\UrlDataConnector\Interfaces\HttpApiConnectionInterface;
+use exface\UrlDataConnector\Interfaces\HttpConnectionInterface;
 use exface\UrlDataConnector\Psr7DataQuery;
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\ClientException;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Psr7\Response;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
 
@@ -233,6 +248,210 @@ final class WebRequestToolTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('exceeded the byte limit');
         AiToolResultHttpResponse::fromAttachment($workbench, $type, $response, ['text/plain'], 3);
+    }
+
+    /**
+     * Fetches the exact advertised OData URL, then uses a base-relative entity path.
+     */
+    #[DataProvider('metadataCacheSettings')]
+    public function testApiFetchesMetadataAndCallsAllowedODataRoute(array $config, int $ttl): void
+    {
+        $metadataUrl = 'https://api.example.test/docs/$metadata?version=4';
+        $document = '<edmx:Edmx xmlns:edmx="http://docs.oasis-open.org/odata/ns/edmx"/>';
+        $workbench = $this->createPartialMock(Workbench::class, ['model', 'eventManager', 'getCache', 'getSecurity']);
+        $security = $this->createStub(SecurityManagerInterface::class);
+        $token = $this->createStub(AuthenticationTokenInterface::class);
+        $token->method('getUsername')->willReturn('tester');
+        $security->method('getAuthenticatedToken')->willReturn($token);
+        $workbench->method('getSecurity')->willReturn($security);
+        $cache = $this->createMock(WorkbenchCacheInterface::class);
+        $workbench->expects($ttl === 0 ? self::never() : self::exactly(2))->method('getCache')->willReturn($cache);
+        $entries = [];
+        $cache->method('get')->willReturnCallback(static function (string $key) use (&$entries) {
+            return $entries[$key] ?? null;
+        });
+        $cache->expects($ttl === 0 ? self::never() : self::once())->method('set')->willReturnCallback(
+            static function (string $key, array $value, int $actualTtl) use (&$entries, $ttl): bool {
+                self::assertSame($ttl, $actualTtl);
+                $entries[$key] = $value;
+                return true;
+            }
+        );
+        $events = $this->createStub(EventManagerInterface::class);
+        $events->method('dispatch')->willReturnArgument(0);
+        $workbench->method('eventManager')->willReturn($events);
+        $connector = new class(new DataConnectorSelector($workbench, '\\' . OData4Connector::class)) extends OData4Connector {
+            public function useMockTransport(MockHandler $handler): void
+            {
+                $this->setClient(new Client(['handler' => HandlerStack::create($handler)]));
+            }
+        };
+        $connector->setUrl('https://api.example.test/v1/');
+        $connector->setMetadataUrl($metadataUrl);
+        $connector->setFixedUrlParams('&format=json');
+        $metadataResponse = static function (RequestInterface $request, array $options) use ($metadataUrl, $document): Response {
+            self::assertSame($metadataUrl, (string) $request->getUri());
+            self::assertFalse($options['allow_redirects']);
+            return new Response(200, ['Content-Type' => 'application/xml', 'Content-Disposition' => 'attachment'], $document);
+        };
+        $handler = new MockHandler([
+            ...array_fill(0, $ttl === 0 ? 2 : 1, $metadataResponse),
+            static function (RequestInterface $request): Response {
+                self::assertSame('https://api.example.test/v1/Products(42)?%24select=Name&format=json', (string) $request->getUri());
+                return new Response(200, ['Content-Type' => 'application/json'], '{"Name":"Product"}');
+            },
+        ]);
+        $connector->useMockTransport($handler);
+        $tool = $this->buildApiTool($workbench, $connector, $config + [
+            'request_paths_allowed' => ['Products(42)'],
+            'allow_redirects' => true,
+        ]);
+        $agent = $this->createStub(AiTaskHandlerInterface::class);
+        $prompt = $this->createStub(TaskInterface::class);
+
+        self::assertStringContainsString('you must call this tool with exactly {"method":"GET","path":"' . $metadataUrl . '"}', $tool->getRules());
+        self::assertStringContainsString('OData metadata', $tool->getRules());
+        self::assertStringNotContainsString('configured prefix', $tool->getRules());
+        $metadataArgs = $tool->normalizeArguments(['method' => 'GET', 'path' => $metadataUrl]);
+        $firstResult = $tool->invoke($agent, $prompt, $metadataArgs)->getValue();
+        self::assertStringContainsString($document, $firstResult);
+        self::assertSame($firstResult, $tool->invoke($agent, $prompt, $metadataArgs)->getValue());
+        self::assertStringContainsString("```json\n{\n  \"Name\": \"Product\"\n}\n```", $tool->invoke($agent, $prompt, ['GET', 'Products(42)', ['$select' => 'Name']])->getValue());
+        self::assertCount(0, $handler);
+
+        $this->expectException(AiToolRuntimeError::class);
+        $this->expectExceptionMessage('The HTTP method or path is not allowed.');
+        $tool->invoke($agent, $prompt, ['GET', 'Orders']);
+    }
+
+    /**
+     * Covers the default lifetime, a custom lifetime, and uncached requests.
+     */
+    public static function metadataCacheSettings(): array
+    {
+        return [
+            'default' => [[], 1800],
+            'custom' => [['api_metadata_cache_time' => 60], 60],
+            'disabled' => [['api_metadata_cache_time' => 0], 0],
+        ];
+    }
+
+    /**
+     * Rejects other absolute URLs and metadata requests with caller-supplied query parameters.
+     */
+    public function testApiRejectsModifiedMetadataRequests(): void
+    {
+        $workbench = $this->createPartialMock(Workbench::class, ['model']);
+        $connector = $this->createMock(HttpApiConnectionInterface::class);
+        $connector->method('getUrl')->willReturn('https://api.example.test/v1/');
+        $connector->method('getMetadataUrl')->willReturn('https://api.example.test/openapi.json');
+        $connector->expects(self::never())->method('query');
+        $tool = $this->buildApiTool($workbench, $connector);
+        $agent = $this->createStub(AiTaskHandlerInterface::class);
+        $prompt = $this->createStub(TaskInterface::class);
+
+        foreach ([
+            ['GET', 'https://api.example.test/openapi.json?other=1'],
+            ['GET', 'https://api.example.test/openapi.json', ['other' => 1]],
+        ] as $arguments) {
+            try {
+                $tool->invoke($agent, $prompt, $arguments);
+                self::fail('Expected the metadata request to be rejected.');
+            } catch (AiToolRuntimeError $error) {
+                self::assertStringContainsString('exact configured metadata URL', $error->getMessage());
+            }
+        }
+    }
+
+    /**
+     * Formats complete JSON without changing values or exceeding the body limit.
+     */
+    public function testRendersJsonWithIndentationAndPreservesOriginalTokens(): void
+    {
+        $workbench = new Workbench();
+        $type = DataTypeFactory::createFromPrototype($workbench, MarkdownDataType::class);
+        $body = '{"id":9223372036854775808,"values":["\\"[]{} ```",{},[]]}';
+        $response = new Response(200, ['Content-Type' => 'application/problem+json; charset=UTF-8'], $body);
+        $result = AiToolResultHttpResponse::fromResponse($workbench, $type, $response, static fn(): bool => false, 1024);
+        $formatted = <<<'JSON'
+        ````json
+        {
+          "id": 9223372036854775808,
+          "values": [
+            "\"[]{} ```",
+            {},
+            []
+          ]
+        }
+        ````
+        JSON;
+        self::assertStringContainsString(str_replace("\r\n", "\n", $formatted), $result->getValue());
+
+        $bounded = AiToolResultHttpResponse::fromResponse($workbench, $type, $response, static fn(): bool => false, strlen($body));
+        self::assertStringContainsString("````json\n" . $body . "\n````", $bounded->getValue());
+
+        $invalid = new Response(200, ['Content-Type' => 'application/json'], '{"id":}');
+        $result = AiToolResultHttpResponse::fromResponse($workbench, $type, $invalid, static fn(): bool => false, 1024);
+        self::assertStringContainsString('Could not pretty-print JSON:', $result->getValue());
+        self::assertStringContainsString("```text\n{\"id\":}\n```", $result->getValue());
+    }
+
+    public function testApiReportsMissingDataSourceWithToolName(): void
+    {
+        $tool = new WebAPITool(new Workbench(), new UxonObject(['name' => 'products_api']));
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/\ATool "products_api" does not point to a data source - set data_source in tool configuration\.\z/');
+        $tool->getRules();
+    }
+
+    /**
+     * Refuses a data source that does not supply a metadata URL on the API origin.
+     */
+    public function testApiRequiresMetadataOnTheApiOrigin(): void
+    {
+        $workbench = $this->createPartialMock(Workbench::class, ['model']);
+        $connector = new HttpConnector(new DataConnectorSelector($workbench, '\\' . HttpConnector::class));
+        $connector->setUrl('https://api.example.test/v1/');
+        $connector->setSwaggerUrl('http://api.example.test/openapi.json');
+        $tool = $this->buildApiTool($workbench, $connector);
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('same scheme (HTTP or HTTPS), host, and port as the API base URL');
+        $tool->getRules();
+    }
+
+    /**
+     * Advertises only the explicitly configured request prefix.
+     */
+    public function testApiRulesUseOnlyTheConfiguredRequestBasePath(): void
+    {
+        $workbench = $this->createPartialMock(Workbench::class, ['model']);
+        $connector = $this->createStub(HttpApiConnectionInterface::class);
+        $connector->method('getUrl')->willReturn('https://api.example.test/api');
+        $connector->method('getMetadataUrl')->willReturn('https://api.example.test/api/docs/openapi.json');
+        $tool = $this->buildApiTool($workbench, $connector);
+
+        self::assertStringNotContainsString('configured prefix', $tool->getRules());
+        self::assertStringNotContainsString('metadata directory', $tool->getRules());
+
+        $configuredTool = new WebAPITool($workbench, new UxonObject([
+            'data_source' => 'example.Shop.ProductsApi',
+            'request_base_path' => 'tickets/2',
+        ]));
+        self::assertStringContainsString('Include the configured prefix `tickets/2/` exactly once at the start of `path`.', $configuredTool->getRules());
+    }
+
+    private function buildApiTool(Workbench $workbench, HttpConnectionInterface $connection, array $config = []): WebAPITool
+    {
+        $source = $this->createStub(DataSourceInterface::class);
+        $source->method('getConnection')->willReturn($connection);
+        $loader = $this->createStub(ModelLoaderInterface::class);
+        $loader->method('loadDataSource')->willReturn($source);
+        $model = $this->createStub(ModelInterface::class);
+        $model->method('getModelLoader')->willReturn($loader);
+        $workbench->method('model')->willReturn($model);
+        return new WebAPITool($workbench, new UxonObject(['data_source' => 'example.Shop.ProductsApi'] + $config));
     }
 
     /**

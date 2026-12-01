@@ -22,13 +22,13 @@ class AiToolResultHttpResponse extends AiToolResultString
      *
      * @param callable(string): bool $removeHeader
      */
-    public static function fromResponse(WorkbenchInterface $workbench, DataTypeInterface $type, ResponseInterface $response, callable $removeHeader, int $maxBytes, ?string $explanation = null): self
+    public static function fromResponse(WorkbenchInterface $workbench, DataTypeInterface $type, ResponseInterface $response, callable $removeHeader, int $maxBytes, ?string $explanation = null, bool $metadata = false): self
     {
         $renderer = new class extends HttpMessageDebugger {
             /**
              * Uses the debugger's header formatting on a safe view of the response.
              */
-            public function render(ResponseInterface $response, callable $removeHeader, int $maxBytes, ?string $explanation): string
+            public function render(ResponseInterface $response, callable $removeHeader, int $maxBytes, ?string $explanation, bool $metadata): string
             {
                 $headers = [];
                 foreach (['Content-Type', 'Content-Language', 'Retry-After'] as $name) {
@@ -43,22 +43,34 @@ class AiToolResultHttpResponse extends AiToolResultString
                 $safe = new Response($response->getStatusCode(), $headers);
                 $markdown = $this->buildMarkdownResponseHeaders($safe);
                 $disposition = trim(explode(';', $response->getHeaderLine('Content-Disposition'), 2)[0]);
-                if (strcasecmp($disposition, 'attachment') === 0) {
+                if (! $metadata && strcasecmp($disposition, 'attachment') === 0) {
                     return ($explanation === null ? '' : $explanation . "\n\n") . $markdown
                         . "\nThe server marked this response as a file, so its body is not shown in text mode.";
                 }
                 $body = $response->getBody();
                 $contentType = strtolower(trim(explode(';', $response->getHeaderLine('Content-Type'), 2)[0]));
-                if ($body->isReadable() && ($contentType === 'text/plain' || $contentType === 'application/json' || str_ends_with($contentType, '+json'))) {
+                $isJson = $contentType === 'application/json' || str_ends_with($contentType, '+json');
+                $isXml = $metadata && (in_array($contentType, ['application/xml', 'text/xml'], true) || str_ends_with($contentType, '+xml'));
+                if ($body->isReadable() && ($contentType === 'text/plain' || $isJson || $isXml)) {
                     if ($body->isSeekable()) {
                         $body->rewind();
                     }
                     $preview = $body->read($maxBytes);
                     if (($body->eof() || $body->read(1) === '' && $body->eof()) && preg_match('//u', $preview)) {
                         if ($preview !== '') {
+                            $language = 'text';
+                            if ($isJson) {
+                                try {
+                                    json_decode($preview, false, 512, JSON_THROW_ON_ERROR);
+                                    $language = 'json';
+                                    $preview = $this->formatJson($preview, $maxBytes);
+                                } catch (\JsonException $error) {
+                                    $markdown .= "\nCould not pretty-print JSON: " . $error->getMessage() . '.';
+                                }
+                            }
                             preg_match_all('/`+/', $preview, $matches);
                             $fence = str_repeat('`', max(3, ...array_map(static fn(string $run): int => strlen($run) + 1, ['', ...$matches[0]])));
-                            $markdown .= "\n" . $fence . "text\n" . $preview . "\n" . $fence;
+                            $markdown .= "\n" . $fence . $language . "\n" . $preview . "\n" . $fence;
                         }
                     } else {
                         $markdown .= "\nResponse body omitted: too large or not valid UTF-8.";
@@ -70,6 +82,41 @@ class AiToolResultHttpResponse extends AiToolResultString
             }
 
             /**
+             * Indents valid JSON without re-encoding numbers, strings, or object keys.
+             */
+            private function formatJson(string $json, int $maxBytes): string
+            {
+                // Match complete strings before structural tokens, so punctuation inside strings stays untouched.
+                if (preg_match_all('~"(?:[^"\\\\]++|\\\\.)*+"|[{}\[\],:]|[^ \t\r\n"{}\[\],:]++~', $json, $matches) === false) {
+                    return $json;
+                }
+                $formatted = '';
+                $depth = 0;
+                $previous = '';
+                foreach ($matches[0] as $token) {
+                    if ($token === '}' || $token === ']') {
+                        --$depth;
+                        if ($previous !== '{' && $previous !== '[') {
+                            $formatted .= "\n" . str_repeat(' ', $depth * 2);
+                        }
+                    } elseif ($previous === '{' || $previous === '[' || $previous === ',') {
+                        $formatted .= "\n" . str_repeat(' ', $depth * 2);
+                    } elseif ($previous === ':') {
+                        $formatted .= ' ';
+                    }
+                    $formatted .= $token;
+                    if (strlen($formatted) > $maxBytes) {
+                        return $json;
+                    }
+                    if ($token === '{' || $token === '[') {
+                        ++$depth;
+                    }
+                    $previous = $token;
+                }
+                return $formatted;
+            }
+
+            /**
              * {@inheritDoc}
              * @see HttpMessageDebugger::escapeMardownTableCellContents()
              */
@@ -78,7 +125,7 @@ class AiToolResultHttpResponse extends AiToolResultString
                 return parent::escapeMardownTableCellContents(MarkdownDataType::escapeCodeInline($text));
             }
         };
-        return new self($workbench, $renderer->render($response, $removeHeader, $maxBytes, $explanation), $type);
+        return new self($workbench, $renderer->render($response, $removeHeader, $maxBytes, $explanation, $metadata), $type);
     }
 
     /**

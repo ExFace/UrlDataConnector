@@ -32,12 +32,20 @@ class OData2Connector extends HttpConnector
     /**
      * @return string
      */
-    public function getMetadataUrl()
+    public function getMetadataUrl(): string
     {
         if (is_null($this->metadataUrl)) {
             return rtrim($this->getUrl(), '/') . '/$metadata';
         }
         return $this->metadataUrl;
+    }
+
+    /**
+     * Identifies the format of this connector's metadata document.
+     */
+    public function getType(): string
+    {
+        return 'OData';
     }
 
     /**

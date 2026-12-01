@@ -13,6 +13,7 @@ use exface\Core\Exceptions\InvalidArgumentException;
 use exface\Core\Factories\DataSourceFactory;
 use exface\Core\Factories\DataTypeFactory;
 use exface\Core\Interfaces\DataTypes\DataTypeInterface;
+use exface\Core\Interfaces\Exceptions\ExceptionInterface;
 use exface\Core\Interfaces\Tasks\TaskInterface;
 use exface\Core\Interfaces\WorkbenchInterface;
 use exface\UrlDataConnector\AI\AiToolResultHttpResponse;
@@ -139,10 +140,13 @@ class WebRequestTool extends AbstractAiTool
 {
     protected const FORMAT_TEXT = 'text';
     protected const FORMAT_ATTACHMENT = 'attachment';
+    protected const DEFAULT_METHODS = [];
+    protected const DEFAULT_PATHS = [];
+    protected const ALLOW_ODATA_PATH_SYNTAX = false;
 
     private string $dataSource = '';
-    private array $methods = [];
-    private array $paths = [];
+    private ?array $methods = null;
+    private ?array $paths = null;
     private ?array $queries = null;
     private ?array $queryParams = null;
     private ?array $bodies = null;
@@ -189,24 +193,16 @@ class WebRequestTool extends AbstractAiTool
         if ($responseFormat === self::FORMAT_ATTACHMENT && $this->responseAttachmentTypesAllowed === []) {
             throw new AiToolRuntimeError($this, $prompt, 'This tool is not configured to return attachments.');
         }
-        $policy = new WebRequestPolicy();
+        $policy = new WebRequestPolicy(static::ALLOW_ODATA_PATH_SYNTAX);
         try {
-            $policy->checkEndpoint(strtoupper($method), $path, $this->methods, $this->paths);
+            $policy->checkEndpoint(strtoupper($method), $path, $this->methods ?? static::DEFAULT_METHODS, $this->paths ?? static::DEFAULT_PATHS);
             $query = $this->readMap($query);
             $headers = $this->readMap($headers);
         } catch (InvalidArgumentException | \JsonException $error) {
             throw new AiToolRuntimeError($this, $prompt, $error instanceof \JsonException ? 'Query and headers must be valid JSON objects.' : $error->getMessage());
         }
 
-        try {
-            $connection = $this->dataSource === '' ? null : DataSourceFactory::createFromModel($this->getWorkbench(), $this->dataSource)->getConnection();
-        } catch (\exface\Core\Interfaces\Exceptions\ExceptionInterface $error) {
-            throw new AiToolRuntimeError($this, $prompt, 'The configured HTTP data source could not be opened.', null, $error);
-        }
-        if (! $connection instanceof HttpConnectionInterface) {
-            throw new AiToolRuntimeError($this, $prompt, 'The configured data source must use an HTTP connector.');
-        }
-
+        $connection = $this->getHttpConnectionForRequest($prompt);
         try {
             $request = $policy->buildRequest((string) $connection->getUrl(), $method, $path, $query, $headers, $this->headers, $body);
         } catch (InvalidArgumentException $error) {
@@ -215,25 +211,98 @@ class WebRequestTool extends AbstractAiTool
             throw new AiToolRuntimeError($this, $prompt, 'Invalid HTTP request URL, headers, or values.');
         }
 
+        return $this->executeRequest($prompt, $connection, $policy, $request, $path, $responseFormat);
+    }
+
+    /**
+     * Resolves the connector for this tool's configured data source.
+     */
+    protected function getHttpConnection(): HttpConnectionInterface
+    {
+        if (trim($this->dataSource) === '') {
+            throw new InvalidArgumentException('Tool "' . $this->getName() . '" does not point to a data source - set data_source in tool configuration.');
+        }
+        $connection = DataSourceFactory::createFromModel($this->getWorkbench(), $this->dataSource)->getConnection();
+        if (! $connection instanceof HttpConnectionInterface) {
+            throw new InvalidArgumentException('The configured data source must use an HTTP connector.');
+        }
+        return $connection;
+    }
+
+    /**
+     * Reports connection configuration failures in the context of a tool call.
+     */
+    final protected function getHttpConnectionForRequest(TaskInterface $prompt): HttpConnectionInterface
+    {
+        try {
+            return $this->getHttpConnection();
+        } catch (InvalidArgumentException $error) {
+            throw new AiToolRuntimeError($this, $prompt, $error->getMessage(), null, $error);
+        } catch (ExceptionInterface $error) {
+            throw new AiToolRuntimeError($this, $prompt, 'The configured HTTP data source could not be opened.', null, $error);
+        }
+    }
+
+    /**
+     * Runs a validated request, including the fixed metadata GET used by WebAPITool.
+     */
+    final protected function executeRequest(TaskInterface $prompt, HttpConnectionInterface $connection, WebRequestPolicy $policy, RequestInterface $request, string $path, string $responseFormat, bool $metadata = false): AiToolResultHttpResponse
+    {
+        [$response, $explanation] = $this->fetchResponse($prompt, $connection, $policy, $request, $path, $metadata);
+        return $this->renderResponse($prompt, $policy, $response, $responseFormat, $explanation, $metadata);
+    }
+
+    /**
+     * Sends the validated request and returns the response and any connector notice.
+     *
+     * @return array{ResponseInterface, ?string}
+     */
+    final protected function fetchResponse(TaskInterface $prompt, HttpConnectionInterface $connection, WebRequestPolicy $policy, RequestInterface $request, string $path, bool $metadata = false): array
+    {
         $dataQuery = new Psr7DataQuery($request);
-        $dataQuery->setRequestValidator(function (RequestInterface $effective) use ($policy, $request, $prompt): void {
+        $dataQuery->setUriFixed($metadata);
+        $dataQuery->setRequestValidator(function (RequestInterface $effective) use ($policy, $request, $prompt, $metadata): void {
             try {
-                $policy->checkEffectiveRequest($request, $effective, $this->queries, $this->queryParams, $this->bodies);
+                if ($metadata && $effective->getUri()->getQuery() !== $request->getUri()->getQuery()) {
+                    throw new InvalidArgumentException('The connector changed the metadata URL.');
+                }
+                $policy->checkEffectiveRequest(
+                    $request,
+                    $effective,
+                    $metadata ? null : $this->queries,
+                    $metadata ? null : $this->queryParams,
+                    $metadata ? [''] : $this->bodies
+                );
             } catch (InvalidArgumentException $error) {
                 throw new AiToolRuntimeError($this, $prompt, $error->getMessage());
             }
         });
         try {
-            $dataQuery->setRequestOptions($this->buildRequestOptions($policy, $request, $path));
+            $options = $this->buildRequestOptions($policy, $request, $path);
+            if ($metadata) {
+                $options['allow_redirects'] = false;
+            }
+            $dataQuery->setRequestOptions($options);
             $result = $connection->query($dataQuery);
         } catch (AiToolRuntimeError $error) {
             throw $error;
-        } catch (\exface\Core\Interfaces\Exceptions\ExceptionInterface | \GuzzleHttp\Exception\GuzzleException $error) {
+        } catch (ExceptionInterface | \GuzzleHttp\Exception\GuzzleException $error) {
             throw new AiToolRuntimeError($this, $prompt, 'The HTTP connector could not complete the request.', null, $error);
         }
         if (! $result instanceof Psr7DataQueryInterface || ($response = $result->getResponse()) === null) {
             throw new AiToolRuntimeError($this, $prompt, 'The connector did not return an HTTP response.');
         }
+        if ($metadata && ($response->getStatusCode() !== 200 || $response->getBody()->getSize() === 0)) {
+            throw new AiToolRuntimeError($this, $prompt, 'Expected a complete API metadata document; received HTTP ' . $response->getStatusCode() . '.');
+        }
+        return [$response, $dataQuery->getResponseExplanation()];
+    }
+
+    /**
+     * Applies the same output filters and limits to live and cached responses.
+     */
+    final protected function renderResponse(TaskInterface $prompt, WebRequestPolicy $policy, ResponseInterface $response, string $responseFormat, ?string $explanation, bool $metadata = false): AiToolResultHttpResponse
+    {
         if ($responseFormat === self::FORMAT_ATTACHMENT) {
             try {
                 return AiToolResultHttpResponse::fromAttachment(
@@ -242,7 +311,7 @@ class WebRequestTool extends AbstractAiTool
                     $response,
                     $this->responseAttachmentTypesAllowed,
                     $this->responseMaxBytes,
-                    $dataQuery->getResponseExplanation()
+                    $explanation
                 );
             } catch (InvalidArgumentException $error) {
                 throw new AiToolRuntimeError($this, $prompt, $error->getMessage());
@@ -254,7 +323,8 @@ class WebRequestTool extends AbstractAiTool
             $response,
             fn(string $name): bool => $policy->matches($name, $this->responseHeadersToRemove),
             $this->responseMaxBytes,
-            $dataQuery->getResponseExplanation()
+            $explanation,
+            $metadata
         );
     }
 
@@ -286,7 +356,7 @@ class WebRequestTool extends AbstractAiTool
                         $redirect = $redirect->withMethod($method)->withBody(Utils::streamFor(''));
                     }
                     // Check each hop against the original base URL and the tool's allowlists.
-                    $policy->checkRedirect($original, $redirect, $path, $this->methods, $this->paths, $this->queries, $this->queryParams, $this->bodies);
+                    $policy->checkRedirect($original, $redirect, $path, $this->methods ?? static::DEFAULT_METHODS, $this->paths ?? static::DEFAULT_PATHS, $this->queries, $this->queryParams, $this->bodies);
                     // Discard the redirect response body so it cannot mix with the final body.
                     // Do not refund its bytes: the download limit covers the whole redirect chain.
                     if (! ftruncate($resource, 0) || ! rewind($resource)) {
@@ -678,6 +748,14 @@ class WebRequestTool extends AbstractAiTool
         }
         $this->responseMaxBytes = $value;
         return $this;
+    }
+
+    /**
+     * Returns the maximum response body size in bytes.
+     */
+    final protected function getResponseMaxBytes(): int
+    {
+        return $this->responseMaxBytes;
     }
 
     /**
