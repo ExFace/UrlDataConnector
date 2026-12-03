@@ -13,3 +13,7 @@ These types of web services are supported by default:
 
 This app includes AI tools to allow agents from [axenox.GenAI](https://github.com/axenox/GenAI/blob/1.x-dev/Docs/index.md)
 to work with web APIs - [read more here](AI/index.md)
+
+## Development
+
+See [development and testing](Development/index.md).
