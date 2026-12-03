@@ -2,20 +2,30 @@
 namespace exface\UrlDataConnector\Facades;
 
 use exface\Core\DataTypes\StringDataType;
+use exface\Core\DataTypes\JsonDataType;
 use exface\Core\DataTypes\UrlDataType;
 use exface\Core\Exceptions\UnexpectedValueException;
 use exface\Core\Facades\AbstractHttpFacade\AbstractHttpFacade;
 use exface\Core\Factories\DataConnectionFactory;
 use exface\UrlDataConnector\DataConnectors\HttpConnector;
+use exface\UrlDataConnector\Psr7DataQuery;
 use GuzzleHttp\Client;
+use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\GuzzleException;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
 use GuzzleHttp\Psr7\Uri;
+use GuzzleHttp\Psr7\UriResolver;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 
 /**
- * Starts Swagger UI for a give OpenAPI compatible data connection
+ * Starts Swagger UI for an OpenAPI compatible data connection.
+ *
+ * Remote definitions are requested without credentials first. If that request fails,
+ * the configured connection is used, including its authentication and headers.
+ * Authenticated definitions are inlined so credentials never need to reach the browser.
+ * If both requests fail, the facade's normal error handling reports the connection error.
  * 
  * Supported URLs:
  * 
@@ -38,7 +48,7 @@ class SwaggerUiFacade extends AbstractHttpFacade
             if ($openApiUrl) {
                 $headers = $this->buildHeadersCommon();
                 $headers['Content-Type'] = 'text/html';
-                return new Response(200, $headers, $this->buildHtmlSwaggerUI($openApiUrl));
+                return new Response(200, $headers, $this->buildHtmlSwaggerUI($connection));
             } else {
                 throw new UnexpectedValueException('Cannot start SwaggerUI for connection ' . $connectionAlias . ' - it does have a `swagger_url` configured');
             }
@@ -57,36 +67,17 @@ class SwaggerUiFacade extends AbstractHttpFacade
     }
 
     /**
-     * Create a HTML that initiates the SwaggerUi dist with the given openapi url.
+     * Creates HTML that initiates Swagger UI for the given connection.
      *
-     * @param string $openapiUrl
+     * @param HttpConnector $connection
      * @return string HTML
      */
-    protected function buildHtmlSwaggerUI(string $openapiUrl): string
+    protected function buildHtmlSwaggerUI(HttpConnector $connection): string
     {
         $siteRoot = $this->getWorkbench()->getUrl();
         $swaggerUI = $siteRoot . 'vendor/npm-asset/swagger-ui-dist';
 
-        // For foreign URLs, we need to check whether the OpenAPI spec is accessible from SwaggerUI (CORS headers).
-        // If not, we fetch it server-side and inline it.
-        if (UrlDataType::isAbsolute($openapiUrl) && ! StringDataType::startsWith($openapiUrl, $siteRoot)) {
-            $httpClient = new Client();
-            try {
-                $request = new Request('GET', $openapiUrl);
-                $response = $httpClient->send($request);
-                if ($this->isAccessibleFromSwaggerUi($response, $siteRoot)) {
-                    $openApiSrc = 'url: "' . $openapiUrl . '"';
-                } else {
-                    $openapiJson = $response->getBody()->getContents();
-                    $openApiSrc = 'spec: ' . $openapiJson;
-                }
-            } catch (\Exception $e) {
-                // Do not throw the exception, just pass the URL to SwaggerUI and let it handle the error
-                $openApiSrc = 'url: "' . $openapiUrl . '"';
-            }
-        } else {
-            $openApiSrc = 'url: "' . $openapiUrl . '"';
-        }
+        $openApiSrc = $this->buildOpenApiSource($connection, new Client(), $siteRoot);
 
         return <<<HTML
         <!-- HTML for static distribution bundle build -->
@@ -132,6 +123,43 @@ class SwaggerUiFacade extends AbstractHttpFacade
           </body>
         </html>
 HTML;
+    }
+
+    /**
+     * Loads a remote definition anonymously, retrying through the connection on HTTP failure.
+     *
+     * Only anonymous, CORS-accessible responses may be fetched again by the browser.
+     * Connection errors propagate to the facade's standard logging and error response.
+     *
+     * @param HttpConnector $connection
+     * @param ClientInterface $httpClient Client without connection credentials
+     * @param string $siteRoot
+     * @return string Swagger UI configuration property
+     */
+    protected function buildOpenApiSource(HttpConnector $connection, ClientInterface $httpClient, string $siteRoot): string
+    {
+        $openapiUrl = $connection->getSwaggerUrl();
+        $request = new Request('GET', $openapiUrl);
+        $usedConnection = false;
+        try {
+            $plainRequest = $request->withUri(UriResolver::resolve(new Uri($siteRoot), $request->getUri()));
+            $response = $httpClient->send($plainRequest);
+        } catch (GuzzleException $e) {
+            $query = $connection->query(new Psr7DataQuery($request));
+            $response = $query->getResponse();
+            if ($response === null) {
+                throw new UnexpectedValueException('The connection returned no OpenAPI definition response.', null, $e);
+            }
+            $usedConnection = true;
+        }
+
+        $sameSite = ! UrlDataType::isAbsolute($openapiUrl) || StringDataType::startsWith($openapiUrl, $siteRoot);
+        if (! $usedConnection && ($sameSite || $this->isAccessibleFromSwaggerUi($response, $siteRoot))) {
+            return 'url: ' . JsonDataType::encodeJson($openapiUrl);
+        }
+
+        // Re-encoding validates JSON and escapes script-closing tags before embedding it in HTML.
+        return 'spec: ' . JsonDataType::encodeJson(JsonDataType::decodeJson((string) $response->getBody(), false));
     }
     
     /**
