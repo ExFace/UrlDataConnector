@@ -23,3 +23,7 @@ By default the agent can use `GET` and `HEAD` on any valid path under the
 connection's base URL. Set `request_paths_allowed` to restrict the routes and
 `request_methods_allowed` to change the allowed methods. These limits apply
 to API calls; they do not block access to the configured metadata document.
+
+Base URLs and relative paths can contain literal asterisks, for example a
+`3.*` API version segment. The tool sends the asterisk unchanged for the API
+server to interpret; it does not expand paths or bypass the request allowlists.

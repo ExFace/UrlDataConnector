@@ -91,11 +91,11 @@ final class WebRequestPolicy
     }
 
     /**
-     * Accepts simple path segments without escapes or dot traversal.
+     * Accepts simple path segments, including literal asterisks, without escapes or dot traversal.
      */
     public function checkPath(string $path): void
     {
-        $segment = $this->allowODataPathSyntax ? "[a-zA-Z0-9._~\$(),'=-]" : '[a-zA-Z0-9._~-]';
+        $segment = $this->allowODataPathSyntax ? "[a-zA-Z0-9._~\$(),'=*-]" : '[a-zA-Z0-9._~*-]';
         if (strlen($path) > 2048 || ! preg_match('#\A(?:' . $segment . '+/)*' . $segment . '*\z#', $path)
             || preg_match('#(?:\A|/)\.{1,2}(?:/|\z)#', $path)) {
             throw new InvalidArgumentException('Use a base-relative path without encoded characters, dot segments, or a query string.');
