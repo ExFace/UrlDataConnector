@@ -10,10 +10,12 @@ use exface\Core\CommonLogic\UxonObject;
 use exface\Core\DataTypes\MarkdownDataType;
 use exface\Core\DataTypes\MimeTypeDataType;
 use exface\Core\Exceptions\InvalidArgumentException;
+use exface\Core\Exceptions\DataSources\DataSourceHasNoConnectionError;
 use exface\Core\Factories\DataSourceFactory;
 use exface\Core\Factories\DataTypeFactory;
 use exface\Core\Interfaces\DataTypes\DataTypeInterface;
 use exface\Core\Interfaces\Exceptions\ExceptionInterface;
+use exface\Core\Interfaces\Log\LoggerInterface;
 use exface\Core\Interfaces\Tasks\TaskInterface;
 use exface\Core\Interfaces\WorkbenchInterface;
 use exface\UrlDataConnector\AI\AiToolResultHttpResponse;
@@ -38,6 +40,8 @@ use Psr\Http\Message\UriInterface;
  * HTTP connector that runs the request validator and honors the per-query options.
  * Custom connectors may not honor these settings. If the connector reports that
  * it returned a debug response, the tool marks it as simulated.
+ * If the data source has no connection, the tool description starts with a
+ * warning explaining why the tool cannot be used. The regular description remains.
  * 
  * ## Allow specific requests
  * 
@@ -159,6 +163,25 @@ class WebRequestTool extends AbstractAiTool
     private int $responseMaxBytes = 65536;
     private float $timeoutResponse = 30;
     private float $timeoutConnect = 10;
+
+    /**
+     * {@inheritDoc}
+     * @see \axenox\GenAI\Common\AbstractAiTool::getDescription()
+     */
+    public function getDescription(): ?string
+    {
+        $description = parent::getDescription();
+        if (trim($this->dataSource) !== '') {
+            try {
+                DataSourceFactory::createFromModel($this->getWorkbench(), $this->dataSource)->getConnection();
+            } catch (DataSourceHasNoConnectionError $error) {
+                $this->getWorkbench()->getLogger()->logException($error, LoggerInterface::WARNING);
+                return 'WARNING: this tool is disabled because data source  "' . $this->dataSource
+                    . '" does not have a connection' . "\n\n" . $description;
+            }
+        }
+        return $description;
+    }
 
     /**
      * {@inheritDoc}

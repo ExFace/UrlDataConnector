@@ -7,6 +7,12 @@ set. The document may be outside the API base path, but its URL must use the
 same scheme (HTTP or HTTPS), host, and port as the API base URL. The URL is
 visible to the model, so keep credentials on the connection.
 
+If the referenced data source has no connection, `WebRequestTool` and `WebAPITool`
+start their tool description with `WARNING: this tool is disabled because data source  "<alias>" does not have a connection`.
+The regular description and any available rules remain, so the agent can explain
+why it cannot use the tool. Connection-dependent API metadata rules are unavailable
+until a connection is configured.
+
 The tool tells the model to fetch the exact metadata URL first, then use the
 document to make base-relative requests with the same tool. Optionally set
 `"request_base_path": "tickets/2"` to tell the model to use `tickets/2/list`

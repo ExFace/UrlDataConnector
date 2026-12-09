@@ -6,6 +6,8 @@ use axenox\GenAI\Interfaces\AiTaskHandlerInterface;
 use axenox\GenAI\Interfaces\AiToolResultInterface;
 use exface\Core\CommonLogic\UxonObject;
 use exface\Core\Exceptions\InvalidArgumentException;
+use exface\Core\Exceptions\DataSources\DataSourceHasNoConnectionError;
+use exface\Core\Interfaces\Log\LoggerInterface;
 use exface\Core\Interfaces\Tasks\TaskInterface;
 use exface\Core\Interfaces\WorkbenchInterface;
 use exface\UrlDataConnector\AI\Common\WebRequestPolicy;
@@ -61,7 +63,13 @@ class WebAPITool extends WebRequestTool
      */
     public function getRules(): ?string
     {
-        $connection = $this->getHttpConnection();
+        try {
+            $connection = $this->getHttpConnection();
+        } catch (DataSourceHasNoConnectionError $error) {
+            $this->getWorkbench()->getLogger()->logException($error, LoggerInterface::WARNING);
+            // The description reports the missing connection; metadata rules require one.
+            return parent::getRules();
+        }
         $call = json_encode(['method' => 'GET', 'path' => $connection->getMetadataUrl()], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         $rules = "Before making any API calls, you must call this tool with exactly {$call} to fetch the {$connection->getType()} metadata.\n\n"
             . 'Use the metadata to choose an operation and fill in its path parameters. '
