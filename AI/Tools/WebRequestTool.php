@@ -10,6 +10,7 @@ use exface\Core\CommonLogic\UxonObject;
 use exface\Core\DataTypes\MarkdownDataType;
 use exface\Core\DataTypes\MimeTypeDataType;
 use exface\Core\Exceptions\InvalidArgumentException;
+use exface\Core\Exceptions\DataSources\DataConnectionNotFoundError;
 use exface\Core\Exceptions\DataSources\DataSourceHasNoConnectionError;
 use exface\Core\Factories\DataSourceFactory;
 use exface\Core\Factories\DataTypeFactory;
@@ -40,8 +41,11 @@ use Psr\Http\Message\UriInterface;
  * HTTP connector that runs the request validator and honors the per-query options.
  * Custom connectors may not honor these settings. If the connector reports that
  * it returned a debug response, the tool marks it as simulated.
- * If the data source has no connection, the tool description starts with a
- * warning explaining why the tool cannot be used. The regular description remains.
+ * If the data source has no connection or its connection cannot be found, the tool
+ * LLM and MCP adapters advertise a disabled warning instead of preventing the agent from starting.
+ * Other connection initialization failures also disable only this tool, with a
+ * different warning. Check the workbench logs for the underlying error.
+ * The regular description remains separate and follows the warning in adapter output.
  * 
  * ## Allow specific requests
  * 
@@ -164,23 +168,15 @@ class WebRequestTool extends AbstractAiTool
     private float $timeoutResponse = 30;
     private float $timeoutConnect = 10;
 
+    private ?HttpConnectionInterface $httpConnection = null;
+
     /**
      * {@inheritDoc}
-     * @see \axenox\GenAI\Common\AbstractAiTool::getDescription()
+     * @see AbstractAiTool::isDisabled()
      */
-    public function getDescription(): ?string
+    public function isDisabled(): bool
     {
-        $description = parent::getDescription();
-        if (trim($this->dataSource) !== '') {
-            try {
-                DataSourceFactory::createFromModel($this->getWorkbench(), $this->dataSource)->getConnection();
-            } catch (DataSourceHasNoConnectionError $error) {
-                $this->getWorkbench()->getLogger()->logException($error, LoggerInterface::WARNING);
-                return 'WARNING: this tool is disabled because data source  "' . $this->dataSource
-                    . '" does not have a connection' . "\n\n" . $description;
-            }
-        }
-        return $description;
+        return parent::isDisabled() || $this->getHttpConnection() === null;
     }
 
     /**
@@ -238,9 +234,37 @@ class WebRequestTool extends AbstractAiTool
     }
 
     /**
-     * Resolves the connector for this tool's configured data source.
+     * Returns the cached connection, disabling the tool if initialization fails.
+     *
+     * @return HttpConnectionInterface|null
      */
-    protected function getHttpConnection(): HttpConnectionInterface
+    protected function getHttpConnection(): ?HttpConnectionInterface
+    {
+        if (parent::isDisabled()) {
+            return null;
+        }
+        if ($this->httpConnection === null) {
+            try {
+                $this->httpConnection = $this->loadHttpConnection();
+            } catch (DataSourceHasNoConnectionError | DataConnectionNotFoundError $error) {
+                $this->getWorkbench()->getLogger()->logException($error, LoggerInterface::WARNING);
+                $this->setDisabled(true, 'data source "' . $this->dataSource
+                    . '" does not have a connection. Configure its connection to enable this tool.');
+            } catch (\Throwable $error) {
+                $this->getWorkbench()->getLogger()->logException($error, LoggerInterface::WARNING);
+                $this->setDisabled(true, 'its data source connection could not be initialized. '
+                    . 'Check the workbench logs and correct the connection configuration to enable this tool.');
+            }
+        }
+        return $this->httpConnection;
+    }
+
+    /**
+     * Loads and validates the connector for this tool's configured data source.
+     *
+     * @return HttpConnectionInterface
+     */
+    protected function loadHttpConnection(): HttpConnectionInterface
     {
         if (trim($this->dataSource) === '') {
             throw new InvalidArgumentException('Tool "' . $this->getName() . '" does not point to a data source - set data_source in tool configuration.');
@@ -257,13 +281,10 @@ class WebRequestTool extends AbstractAiTool
      */
     final protected function getHttpConnectionForRequest(TaskInterface $prompt): HttpConnectionInterface
     {
-        try {
-            return $this->getHttpConnection();
-        } catch (InvalidArgumentException $error) {
-            throw new AiToolRuntimeError($this, $prompt, $error->getMessage(), null, $error);
-        } catch (ExceptionInterface $error) {
-            throw new AiToolRuntimeError($this, $prompt, 'The configured HTTP data source could not be opened.', null, $error);
+        if ($this->isDisabled()) {
+            throw new AiToolRuntimeError($this, $prompt, 'This tool is disabled because ' . $this->getDisabledReason());
         }
+        return $this->getHttpConnection();
     }
 
     /**

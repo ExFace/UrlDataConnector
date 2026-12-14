@@ -396,29 +396,44 @@ final class WebRequestToolTest extends TestCase
         self::assertStringContainsString("```text\n{\"id\":}\n```", $result->getValue());
     }
 
-    public function testApiReportsMissingDataSourceWithToolName(): void
+    public function testApiDisablesToolWithoutDataSource(): void
     {
-        $tool = new WebAPITool(new Workbench(), new UxonObject(['name' => 'products_api']));
+        $workbench = new Workbench();
+        $logger = $this->createMock(\exface\Core\Interfaces\Log\LoggerInterface::class);
+        $logger->expects(self::once())->method('logException')->with(
+            self::callback(static fn(\Throwable $error): bool => $error instanceof InvalidArgumentException
+                && $error->getMessage() === 'Tool "products_api" does not point to a data source - set data_source in tool configuration.'),
+            \exface\Core\Interfaces\Log\LoggerInterface::WARNING
+        );
+        (new \ReflectionProperty(Workbench::class, 'logger'))->setValue($workbench, $logger);
+        $tool = new WebAPITool($workbench, new UxonObject(['name' => 'products_api']));
 
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessageMatches('/\ATool "products_api" does not point to a data source - set data_source in tool configuration\.\z/');
-        $tool->getRules();
+        self::assertTrue($tool->isDisabled());
+        self::assertStringContainsString('its data source connection could not be initialized', $tool->getDisabledReason());
+        self::assertNull($tool->getRules());
     }
 
     /**
-     * Refuses a data source that does not supply a metadata URL on the API origin.
+     * Disables a tool whose metadata URL is not on the API origin.
      */
     public function testApiRequiresMetadataOnTheApiOrigin(): void
     {
         $workbench = $this->createPartialMock(Workbench::class, ['model']);
+        $logger = $this->createMock(\exface\Core\Interfaces\Log\LoggerInterface::class);
+        $logger->expects(self::once())->method('logException')->with(
+            self::callback(static fn(\Throwable $error): bool => $error instanceof InvalidArgumentException
+                && str_contains($error->getMessage(), 'same scheme (HTTP or HTTPS), host, and port as the API base URL')),
+            \exface\Core\Interfaces\Log\LoggerInterface::WARNING
+        );
+        (new \ReflectionProperty(Workbench::class, 'logger'))->setValue($workbench, $logger);
         $connector = new HttpConnector(new DataConnectorSelector($workbench, '\\' . HttpConnector::class));
         $connector->setUrl('https://api.example.test/v1/');
         $connector->setSwaggerUrl('http://api.example.test/openapi.json');
         $tool = $this->buildApiTool($workbench, $connector);
 
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('same scheme (HTTP or HTTPS), host, and port as the API base URL');
-        $tool->getRules();
+        self::assertNull($tool->getRules());
+        self::assertTrue($tool->isDisabled());
+        self::assertStringContainsString('its data source connection could not be initialized', $tool->getDisabledReason());
     }
 
     /**

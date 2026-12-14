@@ -6,8 +6,6 @@ use axenox\GenAI\Interfaces\AiTaskHandlerInterface;
 use axenox\GenAI\Interfaces\AiToolResultInterface;
 use exface\Core\CommonLogic\UxonObject;
 use exface\Core\Exceptions\InvalidArgumentException;
-use exface\Core\Exceptions\DataSources\DataSourceHasNoConnectionError;
-use exface\Core\Interfaces\Log\LoggerInterface;
 use exface\Core\Interfaces\Tasks\TaskInterface;
 use exface\Core\Interfaces\WorkbenchInterface;
 use exface\UrlDataConnector\AI\Common\WebRequestPolicy;
@@ -26,6 +24,11 @@ use Psr\SimpleCache\CacheException;
  * (defaults to `$metadata` under the service URL). The metadata URL must be
  * absolute and on the same origin as the API. Do not put credentials in the
  * URL: the tool gives the exact URL to the model.
+ * If the data source has no connection or its connection cannot be found, the tool
+ * adapters report why it is disabled and how to enable it. The agent can
+ * still work with other tools, but connection-dependent metadata rules are unavailable.
+ * Other connection or metadata configuration failures also produce a disabled
+ * warning; their underlying errors are recorded in the workbench logs.
  * 
  * The agent is instructed to fetch the metadata first. That request is a
  * GET to the configured metadata URL only, even when it is outside the API
@@ -60,16 +63,10 @@ class WebAPITool extends WebRequestTool
 
     /**
      * {@inheritDoc}
+     * @see WebRequestTool::getRules()
      */
     public function getRules(): ?string
     {
-        try {
-            $connection = $this->getHttpConnection();
-        } catch (DataSourceHasNoConnectionError $error) {
-            $this->getWorkbench()->getLogger()->logException($error, LoggerInterface::WARNING);
-            // The description reports the missing connection; metadata rules require one.
-            return parent::getRules();
-        }
         $call = json_encode(['method' => 'GET', 'path' => $connection->getMetadataUrl()], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         $rules = "Before making any API calls, you must call this tool with exactly {$call} to fetch the {$connection->getType()} metadata.\n\n"
             . 'Use the metadata to choose an operation and fill in its path parameters. '
@@ -164,10 +161,13 @@ class WebAPITool extends WebRequestTool
 
     /**
      * Requires usable metadata before allowing this tool to access a connection.
+     *
+     * {@inheritDoc}
+     * @see WebRequestTool::loadHttpConnection()
      */
-    protected function getHttpConnection(): HttpApiConnectionInterface
+    protected function loadHttpConnection(): HttpApiConnectionInterface
     {
-        $connection = parent::getHttpConnection();
+        $connection = parent::loadHttpConnection();
         if (! $connection instanceof HttpApiConnectionInterface) {
             throw new InvalidArgumentException('The configured data source must use an HTTP API connector.');
         }
