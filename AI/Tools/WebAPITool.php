@@ -67,6 +67,10 @@ class WebAPITool extends WebRequestTool
      */
     public function getRules(): ?string
     {
+        $connection = $this->getHttpConnection();
+        if ($connection === null) {
+            return null;
+        }
         $call = json_encode(['method' => 'GET', 'path' => $connection->getMetadataUrl()], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         $rules = "Before making any API calls, you must call this tool with exactly {$call} to fetch the {$connection->getType()} metadata.\n\n"
             . 'Use the metadata to choose an operation and fill in its path parameters. '

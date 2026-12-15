@@ -27,20 +27,6 @@ Actual tool calls check availability before using the connection. A disabled too
 returns a normal tool error with its recorded reason instead of sending a request.
 Other errors during tool calls retain their normal tool-error handling.
 
-Both tools use the shared availability API: `isDisabled()` checks prerequisites,
-and `getDisabledReason()` returns the recorded explanation. `getDescription()`
-returns only the normal description without checking availability. Adapters check
-`isDisabled()` and combine the description with either the disabled reason or the
-rules; disabled tools' rules are not evaluated. The connection accessor loads and
-validates the connection once per configured tool instance, caches successful
-connections, and records failures via `setDisabled()`. `isDisabled()` checks the
-explicit state and connection availability; it does not build or cache rules.
-Rules are generated separately using the cached connection. Repeated reads do not
-repeat connection lookups or warning logs.
-`setDisabled(true, $reason)` can disable the tool explicitly without opening a
-connection. `setDisabled(false, '')` clears a disabled state and allows a failed
-initialization to be retried on the next availability check.
-
 The tool tells the model to fetch the exact metadata URL first, then use the
 document to make base-relative requests with the same tool. Optionally set
 `"request_base_path": "tickets/2"` to tell the model to use `tickets/2/list`
